@@ -14,7 +14,7 @@ from pydicom_seg.segmentation_dataset import (
 
 
 class TestSegmentationDataset:
-    def setup(self) -> None:
+    def setup_method(self) -> None:
         self.dataset = SegmentationDataset(
             rows=1, columns=1, segmentation_type=SegmentationType.BINARY
         )
