@@ -62,7 +62,7 @@ class TestDimensionOrganizationSequence:
 
 
 class TestOrientationConversions:
-    def setup(self) -> None:
+    def setup_method(self) -> None:
         dcm_path = str(
             pathlib.Path(__file__).parent.parent
             / "pydicom_seg"

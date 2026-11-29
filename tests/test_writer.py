@@ -13,7 +13,7 @@ from pydicom_seg.writer import FractionalWriter
 
 
 class TestMultiClassWriter:
-    def setup(self) -> None:
+    def setup_method(self) -> None:
         self.template = from_dcmqi_metainfo(
             os.path.join(
                 os.path.dirname(os.path.dirname(__file__)),
@@ -263,7 +263,7 @@ class TestMultiClassWriter:
 
 
 class TestFractionalWriter:
-    def setup(self) -> None:
+    def setup_method(self) -> None:
         self.template = from_dcmqi_metainfo(
             os.path.join(
                 os.path.dirname(os.path.dirname(__file__)),
