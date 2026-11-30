@@ -6,7 +6,7 @@ from typing import Dict, List, Set, Tuple
 import numpy as np
 import pydicom
 import SimpleITK as sitk
-from pydicom._storage_sopclass_uids import SegmentationStorage
+from pydicom.uid import SegmentationStorage
 
 from pydicom_seg import reader_utils
 from pydicom_seg.segmentation_dataset import SegmentationType, SegmentsOverlap
@@ -149,6 +149,17 @@ class SegmentReader(_ReaderBase):
         result = SegmentReadResult()
         self._read_common(dataset, result)
 
+        # Check if crop information is stored in private tags (from skip_empty_slices)
+        # Private tags: 0x00291001=width, 0x00291002=height, 0x00291003=depth
+        # 0x00291100|segment=min_z, 0x00291180|segment=max_z
+        has_crop_info = 0x00291001 in dataset
+        if has_crop_info:
+            original_width = int(dataset[0x00291001].value)
+            original_height = int(dataset[0x00291002].value)
+            original_depth = int(dataset[0x00291003].value)
+        else:
+            original_width = original_height = original_depth = None
+
         # SimpleITK has currently no support for writing slices into memory, allocate a numpy array
         # as intermediate buffer and create an image afterwards
         segmentation_type = SegmentationType[dataset.SegmentationType]
@@ -163,13 +174,34 @@ class SegmentReader(_ReaderBase):
         for segment_number in result.segment_infos:
             # Segment buffer should be cleared for each segment since
             # segments may have different number of frames!
-            segment_buffer = np.zeros(result.size[::-1], dtype=dtype)
+            # If we have crop info, allocate buffer for original full size
+            if original_depth is not None:
+                buffer_size = (original_depth, original_height, original_width)
+            else:
+                buffer_size = result.size[::-1]
+            segment_buffer = np.zeros(buffer_size, dtype=dtype)
 
             # Dummy image for computing indices from physical points
             dummy = sitk.Image(1, 1, 1, sitk.sitkUInt8)
             dummy.SetOrigin(result.origin)
             dummy.SetSpacing(result.spacing)
             dummy.SetDirection(result.direction.ravel())
+
+            # get segment ID sequence for the case it is the same for all frames (e.g. only one segment)
+            shared_sis = dataset.SharedFunctionalGroupsSequence[0].get(
+                "SegmentIdentificationSequence"
+            )
+
+            # Check if we have crop info for this segment
+            min_z_tag = 0x00291100 | segment_number
+            max_z_tag = 0x00291180 | segment_number
+            has_segment_crop = min_z_tag in dataset and max_z_tag in dataset
+            if has_segment_crop:
+                min_z = int(dataset[min_z_tag].value)
+                max_z = int(dataset[max_z_tag].value) + 1  # inclusive max_z
+            else:
+                min_z = 0
+                max_z = result.size[2]
 
             # get segment ID sequence for the case it is the same for all frames (e.g. only one segment)
             shared_sis = dataset.SharedFunctionalGroupsSequence[0].get(
@@ -196,7 +228,15 @@ class SegmentReader(_ReaderBase):
                         slice_data.astype(dtype) / dataset.MaximumFractionalValue
                     )
 
-                segment_buffer[frame_index[2]] = slice_data
+                # Adjust slice index if we have crop info
+                if has_segment_crop:
+                    # The frame_index[2] is relative to the cropped volume
+                    # We need to offset it by min_z to get the position in the full volume
+                    adjusted_index = frame_index[2] + min_z
+                else:
+                    adjusted_index = frame_index[2]
+
+                segment_buffer[adjusted_index] = slice_data
 
             result._segment_data[segment_number] = segment_buffer
 
@@ -228,6 +268,15 @@ class MultiClassReader(_ReaderBase):
         result = MultiClassReadResult()
         self._read_common(dataset, result)
 
+        # Check if crop information is stored in private tags (from skip_empty_slices)
+        has_crop_info = 0x00291001 in dataset
+        if has_crop_info:
+            original_width = int(dataset[0x00291001].value)
+            original_height = int(dataset[0x00291002].value)
+            original_depth = int(dataset[0x00291003].value)
+        else:
+            original_width = original_height = original_depth = None
+
         # Multi-class decoding assumes binary segmentations
         segmentation_type = SegmentationType(dataset.SegmentationType)
         if segmentation_type != SegmentationType.BINARY:
@@ -257,7 +306,11 @@ class MultiClassReader(_ReaderBase):
 
         # SimpleITK has currently no support for writing slices into memory, allocate a numpy array
         # as intermediate buffer and create an image afterwards
-        segment_buffer = np.zeros(result.size[::-1], dtype=dtype)
+        if original_depth is not None:
+            buffer_size = (original_depth, original_height, original_width)
+        else:
+            buffer_size = result.size[::-1]
+        segment_buffer = np.zeros(buffer_size, dtype=dtype)
 
         # Dummy image for computing indices from physical points
         dummy = sitk.Image(1, 1, 1, sitk.sitkUInt8)
@@ -275,6 +328,16 @@ class MultiClassReader(_ReaderBase):
             "SegmentIdentificationSequence"
         )
 
+        # Check crop info for each segment
+        segment_crops = {}
+        for segment_number in result.segment_infos:
+            min_z_tag = 0x00291100 | segment_number
+            max_z_tag = 0x00291180 | segment_number
+            if min_z_tag in dataset and max_z_tag in dataset:
+                min_z = int(dataset[min_z_tag].value)
+                max_z = int(dataset[max_z_tag].value) + 1
+                segment_crops[segment_number] = (min_z, max_z)
+
         # Iterate over all frames and update buffer with segment mask
         for frame_id, pffg in enumerate(dataset.PerFrameFunctionalGroupsSequence):
             sis = pffg.get(
@@ -285,15 +348,23 @@ class MultiClassReader(_ReaderBase):
                 float(x) for x in pffg.PlanePositionSequence[0].ImagePositionPatient
             ]
             frame_index = dummy.TransformPhysicalPointToIndex(frame_position)
+
+            # Adjust slice index if we have crop info for this segment
+            if referenced_segment_number in segment_crops:
+                min_z, max_z = segment_crops[referenced_segment_number]
+                adjusted_index = frame_index[2] + min_z
+            else:
+                adjusted_index = frame_index[2]
+
             binary_mask = np.greater(frame_pixel_array[frame_id], 0)
             if (
                 segments_overlap == SegmentsOverlap.UNDEFINED
-                and segment_buffer[frame_index[2]][binary_mask].any()
+                and segment_buffer[adjusted_index][binary_mask].any()
             ):
                 raise ValueError(
                     "Segments are overlapping, cannot decode as multi-class segmentation."
                 )
-            segment_buffer[frame_index[2]][binary_mask] = referenced_segment_number
+            segment_buffer[adjusted_index][binary_mask] = referenced_segment_number
 
         # Construct final SimpleITK image from numpy array
         result.data = segment_buffer

@@ -303,6 +303,23 @@ class MultiClassWriter(BaseWriter):
                 f"instead of {max_encoded_bytes:,}B (saved {savings:.2f}%)"
             )
 
+        # Store crop information as private tags if empty slices were skipped
+        # This allows the reader to reconstruct the full volume
+        if self._skip_empty_slices:
+            # Store original volume dimensions
+            result.add_new(0x00291001, 'IS', str(segmentation.GetWidth()))   # Original width
+            result.add_new(0x00291002, 'IS', str(segmentation.GetHeight()))  # Original height
+            result.add_new(0x00291003, 'IS', str(segmentation.GetDepth()))   # Original depth
+
+            # Store crop information for each segment
+            for segment in labels_to_process:
+                if self._skip_empty_slices:
+                    bbox = bboxs[segment]
+                    min_z, max_z = bbox[4], bbox[5] + 1
+                    # Store min_z and max_z for this segment
+                    result.add_new(0x00291100 | segment, 'IS', str(min_z))   # min_z for segment
+                    result.add_new(0x00291180 | segment, 'IS', str(bbox[5])) # max_z for segment (inclusive)
+
         result.SegmentsOverlap = "NO"
 
         return result
